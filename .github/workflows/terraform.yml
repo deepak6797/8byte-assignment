@@ -1,0 +1,92 @@
+name: Terraform
+
+# Plans infra changes on PRs that touch infra/, applies to staging
+# automatically on merge to main, and gates production behind the same
+# manual-approval GitHub Environment used by cd.yml.
+
+on:
+  pull_request:
+    branches: [main]
+    paths: ["infra/**"]
+  push:
+    branches: [main]
+    paths: ["infra/**"]
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+
+defaults:
+  run:
+    working-directory: infra
+
+jobs:
+  plan:
+    name: Plan (staging)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.5"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - run: terraform init -backend-config=environments/staging.backend.hcl
+
+      - run: terraform validate
+
+      - run: terraform plan -var-file=environments/staging.tfvars -no-color -out=tfplan
+        continue-on-error: false
+
+  apply-staging:
+    name: Apply (staging)
+    if: github.ref == 'refs/heads/main'
+    needs: plan
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.5"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - run: terraform init -backend-config=environments/staging.backend.hcl
+      - run: terraform apply -var-file=environments/staging.tfvars -auto-approve
+
+  apply-production:
+    name: Apply (production)
+    if: github.ref == 'refs/heads/main'
+    needs: apply-staging
+    runs-on: ubuntu-latest
+    # Requires manual approval - configure required reviewers on the
+    # "production" Environment in repo Settings.
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.5"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - run: terraform init -backend-config=environments/production.backend.hcl
+      - run: terraform apply -var-file=environments/production.tfvars -auto-approve

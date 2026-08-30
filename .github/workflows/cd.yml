@@ -1,0 +1,156 @@
+name: CD
+
+# On merge to main: build & push the image, scan it, deploy to staging
+# automatically, then gate production behind a manual approval (a GitHub
+# Environment with required reviewers - configure this once in
+# Settings > Environments > production > "Required reviewers").
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - ".github/workflows/cd.yml"
+
+permissions:
+  contents: read
+  id-token: write # for OIDC auth to AWS, no long-lived AWS keys stored in the repo
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: todo-app
+
+jobs:
+  test:
+    name: Run tests before shipping
+    uses: ./.github/workflows/ci.yml
+    secrets: inherit
+
+  build-scan-push:
+    name: Build, scan, and push image
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build image
+        working-directory: app
+        run: |
+          docker build -t "$REGISTRY/$ECR_REPOSITORY:${{ github.sha }}" -t "$REGISTRY/$ECR_REPOSITORY:latest" .
+        env:
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+
+      - name: Scan image for vulnerabilities (Trivy)
+        uses: aquasecurity/trivy-action@0.24.0
+        with:
+          image-ref: "${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}"
+          format: "table"
+          severity: "CRITICAL,HIGH"
+          exit-code: "1" # fail the pipeline on critical/high findings
+          ignore-unfixed: true
+
+      - name: Push image
+        run: |
+          docker push "$REGISTRY/$ECR_REPOSITORY:${{ github.sha }}"
+          docker push "$REGISTRY/$ECR_REPOSITORY:latest"
+        env:
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+
+      - id: image
+        run: echo "image=${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}" >> "$GITHUB_OUTPUT"
+
+  deploy-staging:
+    name: Deploy to staging
+    needs: build-scan-push
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+      url: ${{ steps.deploy.outputs.url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Render new task definition
+        id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition-arn: todo-app-staging-app # existing task def family:revision resolved by the action
+          container-name: app
+          image: ${{ needs.build-scan-push.outputs.image }}
+
+      - name: Deploy to ECS (staging)
+        id: deploy
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          service: todo-app-staging-app-svc
+          cluster: todo-app-staging-cluster
+          wait-for-service-stability: true
+
+  deploy-production:
+    name: Deploy to production
+    needs: [build-scan-push, deploy-staging]
+    runs-on: ubuntu-latest
+    # This environment must have "Required reviewers" configured in repo
+    # settings -> the job pauses here until someone approves it manually.
+    environment:
+      name: production
+      url: ${{ steps.deploy.outputs.url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Render new task definition
+        id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition-arn: todo-app-production-app
+          container-name: app
+          image: ${{ needs.build-scan-push.outputs.image }}
+
+      - name: Deploy to ECS (production)
+        id: deploy
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          service: todo-app-production-app-svc
+          cluster: todo-app-production-cluster
+          wait-for-service-stability: true
+
+  notify-on-failure:
+    name: Notify Slack on failure
+    if: failure()
+    needs: [test, build-scan-push, deploy-staging, deploy-production]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Slack notification
+        uses: slackapi/slack-github-action@v2.0.0
+        with:
+          webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
+          webhook-type: incoming-webhook
+          payload: |
+            {
+              "text": "Deployment pipeline failed on `${{ github.repository }}` @ ${{ github.sha }} - ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            }
